@@ -6679,5 +6679,11 @@
 #define IDS_DOCK_SPRING_DROPPED                                                          8032
 #define IDS_SETTINGS_SIDEBAR_NEW_TAB                                                     8033
 #define IDS_SETTINGS_SIDEBAR_NEW_TAB_DESC                                                8034
+#define IDS_SETTINGS_SEC_COPY_MOVE                                                       8063
+#define IDS_SEC_DESC_COPY_MOVE                                                           8064
+#define IDS_SETTINGS_FILE_OPS_ENGINE                                                     8065
+#define IDS_SETTINGS_FILE_OPS_ENGINE_DESC                                                8066
+#define IDS_FILE_OPS_ENGINE_BUILT_IN                                                     8067
+#define IDS_FILE_OPS_ENGINE_EXPLORER                                                     8068
 
 #endif  // PULSE_STRING_IDS_H

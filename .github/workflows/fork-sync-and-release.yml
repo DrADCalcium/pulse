@@ -1,0 +1,328 @@
+name: Fork sync upstream and auto release
+
+on:
+  schedule:
+    # Check upstream main & releases every 2 hours.
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build and publish a custom release from current custom branch'
+        type: boolean
+        default: false
+      run_ops_tests:
+        description: 'Run targeted elevated transfer unit tests during build'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: fork-sync-and-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: jimmgreen/pulse
+  CUSTOM_BRANCH: custom
+  MIRROR_BRANCH: main
+
+jobs:
+  sync-and-detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      build_sha: ${{ steps.sync.outputs.build_sha }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+      allow_overwrite: ${{ steps.sync.outputs.allow_overwrite }}
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CUSTOM_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+
+      - name: Sync upstream and detect new release
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+          FORK_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${MIRROR_BRANCH}" --tags --no-recurse-submodules
+
+          open_or_update_issue() {
+            local title="$1"
+            local body="$2"
+            {
+              echo "## ${title}"
+              echo ""
+              echo "${body}"
+            } >> "$GITHUB_STEP_SUMMARY" || true
+            local existing
+            existing=$(gh issue list --repo "$FORK_REPO" --state open --search "in:title \"[Auto-Sync]\"" --json number --jq '.[0].number // ""' 2>/dev/null || true)
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$FORK_REPO" --title "$title" --body "$body" 2>/dev/null || echo "::warning::Could not update GitHub issue #${existing}."
+            else
+              gh issue create --repo "$FORK_REPO" --title "$title" --body "$body" 2>/dev/null || echo "::warning::Could not create GitHub issue (check if Issues are enabled on ${FORK_REPO})."
+            fi
+          }
+
+          close_sync_issues() {
+            local numbers
+            numbers=$(gh issue list --repo "$FORK_REPO" --state open --search "in:title \"[Auto-Sync]\"" --json number --jq '.[].number' 2>/dev/null || true)
+            for num in $numbers; do
+              gh issue close "$num" --repo "$FORK_REPO" --comment "Auto-sync succeeded on run ${RUN_URL}." 2>/dev/null || true
+            done
+          }
+
+          # 1. Query latest published upstream Pulse app release (ignore preview pack releases).
+          UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=50" --jq '
+            [.[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | .[0].tag_name // ""
+          ')
+          echo "Latest upstream Pulse release tag: ${UPSTREAM_TAG:-<none>}"
+
+          NEED_RELEASE_BUILD="false"
+          if [ -n "$UPSTREAM_TAG" ]; then
+            UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
+            FORK_TAG="custom-v${UPSTREAM_VERSION}"
+            IS_DRAFT=$(gh release view "$FORK_TAG" --repo "$FORK_REPO" --json isDraft --jq '.isDraft' 2>/dev/null || echo "missing")
+            echo "Fork release ${FORK_TAG} status: ${IS_DRAFT}"
+            if [ "$IS_DRAFT" != "false" ]; then
+              NEED_RELEASE_BUILD="true"
+            fi
+          fi
+
+          # 2. Best-effort fast-forward mirror of origin/main to upstream/main.
+          MIRROR_WARNING=""
+          if ! MIRROR_ERR=$(git push origin "refs/remotes/upstream/${MIRROR_BRANCH}:refs/heads/${MIRROR_BRANCH}" 2>&1); then
+            echo "::warning::Could not fast-forward ${MIRROR_BRANCH}: ${MIRROR_ERR}"
+            MIRROR_WARNING="$MIRROR_ERR"
+          else
+            echo "Synced ${MIRROR_BRANCH} -> upstream/${MIRROR_BRANCH}"
+          fi
+
+          ORIG_HEAD=$(git rev-parse HEAD)
+          BUILD_SHA=""
+          MAIN_CONFLICT=""
+
+          # 3. Stage 1: If a new upstream release needs to be built, merge that release tag first
+          #    so the release build contains the exact release + custom features without post-tag commits.
+          if [ "$NEED_RELEASE_BUILD" = "true" ] && [ -n "$UPSTREAM_TAG" ]; then
+            if git rev-parse --verify "refs/tags/${UPSTREAM_TAG}" >/dev/null 2>&1; then
+              if ! git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}" HEAD; then
+                echo "Merging upstream release tag ${UPSTREAM_TAG} into ${CUSTOM_BRANCH}..."
+                if ! git merge --no-edit -m "chore(sync): merge upstream release ${UPSTREAM_TAG} into ${CUSTOM_BRANCH}" "refs/tags/${UPSTREAM_TAG}"; then
+                  CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+                  git merge --abort || true
+                  BODY=$(cat <<EOF
+          自动合并上游 Release \`${UPSTREAM_TAG}\` 到 \`${CUSTOM_BRANCH}\` 时出现冲突，已安全中止合并（未覆盖任何自定义修改）。
+
+          ### 冲突文件
+          \`\`\`
+          ${CONFLICTS:-<unknown>}
+          \`\`\`
+
+          ### 本地解决步骤
+          \`\`\`bash
+          git fetch upstream --tags
+          git checkout ${CUSTOM_BRANCH}
+          git pull origin ${CUSTOM_BRANCH}
+          git merge ${UPSTREAM_TAG}
+          # 解决冲突并提交后推送：
+          git push origin ${CUSTOM_BRANCH}
+          \`\`\`
+
+          推送完成后，可在 Actions 中手动运行 **Fork sync upstream and auto release**，或等待下一次定时任务自动完成构建发布。
+
+          触发记录：${RUN_URL}
+          EOF
+          )
+                  open_or_update_issue "[Auto-Sync] Merge conflict with upstream release ${UPSTREAM_TAG}" "$BODY"
+                  exit 1
+                fi
+              fi
+              BUILD_SHA=$(git rev-parse HEAD)
+              echo "Release build commit prepared at ${BUILD_SHA}"
+            else
+              echo "::warning::Upstream tag ${UPSTREAM_TAG} was not found after fetch."
+            fi
+          fi
+
+          # 4. Stage 2: Keep custom branch synced with upstream/main as well.
+          if ! git merge-base --is-ancestor "refs/remotes/upstream/${MIRROR_BRANCH}" HEAD; then
+            echo "Merging upstream/${MIRROR_BRANCH} into ${CUSTOM_BRANCH}..."
+            if ! git merge --no-edit -m "chore(sync): merge upstream/${MIRROR_BRANCH} into ${CUSTOM_BRANCH}" "refs/remotes/upstream/${MIRROR_BRANCH}"; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+              git merge --abort || true
+              MAIN_CONFLICT="${CONFLICTS:-<unknown>}"
+              BODY=$(cat <<EOF
+          自动合并 \`upstream/${MIRROR_BRANCH}\` 到 \`${CUSTOM_BRANCH}\` 时出现冲突，已安全中止合并（未覆盖任何自定义修改）。
+
+          ### 冲突文件
+          \`\`\`
+          ${MAIN_CONFLICT}
+          \`\`\`
+
+          ### 本地解决步骤
+          \`\`\`bash
+          git fetch upstream
+          git checkout ${CUSTOM_BRANCH}
+          git pull origin ${CUSTOM_BRANCH}
+          git merge upstream/${MIRROR_BRANCH}
+          # 解决冲突并提交后推送：
+          git push origin ${CUSTOM_BRANCH}
+          \`\`\`
+
+          触发记录：${RUN_URL}
+          EOF
+          )
+              open_or_update_issue "[Auto-Sync] Merge conflict with upstream/${MIRROR_BRANCH}" "$BODY"
+              if [ -z "$BUILD_SHA" ]; then
+                exit 1
+              fi
+              echo "::warning::upstream/${MIRROR_BRANCH} conflicted, but release commit ${BUILD_SHA} is clean and will continue."
+            fi
+          fi
+
+          # 5. Push custom branch if new merge commits were created.
+          NEW_HEAD=$(git rev-parse HEAD)
+          if [ "$NEW_HEAD" != "$ORIG_HEAD" ]; then
+            if ! PUSH_ERR=$(git push origin "HEAD:refs/heads/${CUSTOM_BRANCH}" 2>&1); then
+              echo "::error::Failed to push ${CUSTOM_BRANCH}: ${PUSH_ERR}"
+              if echo "$PUSH_ERR" | grep -qi "workflow"; then
+                BODY=$(cat <<EOF
+          上游本次提交修改了 \`.github/workflows/\` 文件，GitHub 默认的 \`GITHUB_TOKEN\` 没有推送 workflow 变更的权限，因此自动推送被拒绝（自定义代码未受影响）。
+
+          ### 永久解决方式（推荐）
+          创建一个带 \`repo\` + \`workflow\` 权限的 Personal Access Token，添加到仓库 Secret \`FORK_SYNC_TOKEN\`，之后即使上游修改 workflow 也能全自动同步。
+
+          ### 或临时本地同步一次
+          \`\`\`bash
+          git fetch upstream --tags
+          git checkout ${CUSTOM_BRANCH}
+          git merge upstream/${MIRROR_BRANCH}
+          git push origin ${CUSTOM_BRANCH}
+          \`\`\`
+
+          错误信息：
+          \`\`\`
+          ${PUSH_ERR}
+          \`\`\`
+
+          触发记录：${RUN_URL}
+          EOF
+          )
+                open_or_update_issue "[Auto-Sync] Workflow permission required to push upstream changes" "$BODY"
+              fi
+              exit 1
+            fi
+            echo "Pushed updated ${CUSTOM_BRANCH} (${ORIG_HEAD} -> ${NEW_HEAD})"
+          else
+            echo "${CUSTOM_BRANCH} is already up to date with upstream."
+          fi
+
+          if [ -z "$MAIN_CONFLICT" ] && [ -z "$MIRROR_WARNING" ]; then
+            close_sync_issues
+          fi
+
+          # 6. Decide whether to trigger build & release.
+          SHOULD_BUILD="false"
+          ALLOW_OVERWRITE="false"
+          if [ "$FORCE_BUILD" = "true" ]; then
+            SHOULD_BUILD="true"
+            BUILD_SHA="$NEW_HEAD"
+            ALLOW_OVERWRITE="true"
+          elif [ "$NEED_RELEASE_BUILD" = "true" ] && [ -n "$BUILD_SHA" ]; then
+            SHOULD_BUILD="true"
+            ALLOW_OVERWRITE="false"
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "build_sha=${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "allow_overwrite=${ALLOW_OVERWRITE}" >> "$GITHUB_OUTPUT"
+
+          echo "Decision: should_build=${SHOULD_BUILD}, build_sha=${BUILD_SHA}, upstream_tag=${UPSTREAM_TAG}, allow_overwrite=${ALLOW_OVERWRITE}"
+
+  l10n:
+    needs: sync-and-detect
+    if: needs.sync-and-detect.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync-and-detect.outputs.build_sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r tools/l10n/requirements.txt
+      - run: python tools/l10n/gen_strings.py --check
+      - run: python tools/l10n/check_service_text.py
+      - run: python tools/l10n/check_no_pick.py
+
+  build-and-publish:
+    needs: [sync-and-detect, l10n]
+    if: needs.sync-and-detect.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync-and-detect.outputs.build_sha }}
+          fetch-depth: 0
+
+      - name: Build custom Windows x64 installer
+        shell: pwsh
+        env:
+          RUN_OPS_TESTS: ${{ inputs.run_ops_tests || false }}
+        run: |
+          $runTests = $env:RUN_OPS_TESTS -eq 'true'
+          ./scripts/fork_build_release.ps1 -Repository "${{ github.repository }}" -RunOpsTests:$runTests
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-custom-installer-windows
+          path: dist/PulseSetup-*.exe
+          if-no-files-found: error
+
+      - name: Sign update manifest and publish fork release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_UPDATE_PRIVATE_KEY: ${{ secrets.FORK_UPDATE_PRIVATE_KEY }}
+          UPSTREAM_REPO: ${{ env.UPSTREAM_REPO }}
+          UPSTREAM_TAG: ${{ needs.sync-and-detect.outputs.upstream_tag }}
+          BUILD_SHA: ${{ needs.sync-and-detect.outputs.build_sha }}
+          ALLOW_OVERWRITE: ${{ needs.sync-and-detect.outputs.allow_overwrite }}
+        run: |
+          $overwrite = $env:ALLOW_OVERWRITE -eq 'true'
+          ./scripts/fork_publish_release.ps1 `
+            -Repository "${{ github.repository }}" `
+            -UpstreamRepository "$env:UPSTREAM_REPO" `
+            -UpstreamTag "$env:UPSTREAM_TAG" `
+            -TargetCommit "$env:BUILD_SHA" `
+            -AllowOverwrite:$overwrite
+
+      - name: Upload signed update manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-custom-update-manifest
+          path: dist/update-manifest.json
+          if-no-files-found: error
